@@ -193,13 +193,24 @@ def main():
             }
 
             if extra:
-                entry["category"] = "FW"
+                entry["category"] = "framework"
                 entry["extra_ops"] = extra
+                entry["action"] = "fix_dispatch"
+                entry["recommendation"] = "Integration agent: B has extra ops that A doesn't. Fix the framework dispatch path."
             elif name in b_specific or (k.get("side") == "b_only" and _kernel_base(name) not in a_kernel_bases):
-                entry["category"] = "KN-B"
+                entry["category"] = "kernel_b"
                 report["ncu_kernels"].append(name)
+                if parent_b and parent_a:
+                    a_kernels = build_op_kernels(chains_a).get(parent_a, set())
+                    if a_kernels and _kernel_base(name) not in {_kernel_base(k) for k in a_kernels}:
+                        entry["action"] = "change_signature"
+                        entry["recommendation"] = "Kernel generation: A uses a different kernel for the same op. Generate matching variant."
+                    else:
+                        entry["action"] = "pending"
+                else:
+                    entry["action"] = "pending"
             else:
-                entry["category"] = "SHARED"
+                continue
 
             # Attach dispatch chain with shapes for B
             chain_b = chains_b.get(parent_b, {}) if parent_b else {}
@@ -224,11 +235,12 @@ def main():
 
         print(f"\n  {wname}: {total_a:.1f}ms ({label_a}) → {total_b:.1f}ms ({label_b})")
         for r in results:
-            tag = r["category"]
+            tag = {"framework": "FW", "kernel_b": "KN-B", "shared": "SHARED"}[r["category"]]
+            action = r.get("action", "")
             extra_str = ""
             if r.get("extra_ops"):
                 extra_str = " ← " + ", ".join(e["op"] for e in r["extra_ops"])
-            print(f"    [{tag:>6}] +{r['delta_ms']:.2f}ms  {r['kernel']}{extra_str}")
+            print(f"    [{tag:>6}] {action:<16} +{r['delta_ms']:.2f}ms  {r['kernel']}{extra_str}")
 
     # Capture GPU info via torch (works in containers without nvidia-smi)
     try:
@@ -246,9 +258,15 @@ def main():
     # Deduplicate NCU targets
     report["ncu_kernels"] = sorted(set(report["ncu_kernels"]))
     report["legend"] = {
-        "FW": "Framework issue — B has extra ops in its dispatch path that A doesn't. Fix the dispatch path.",
-        "KN-B": "B-specific kernel — different kernel than A for the same op. NCU target for kernel optimization.",
-        "SHARED": "Same kernel in both backends. Regression is not caused by the backend change.",
+        "FW": "Framework issue — B has extra ops in its dispatch path that A doesn't.",
+        "KN-B": "B-specific kernel — different kernel than A for the same op.",
+    }
+    report["actions"] = {
+        "optimize": "Kernel optimizer target. Optimize kernel using NCU metrics + shapes.",
+        "fuse": "Kernel generation target. Kernel too small — generate fused kernel with neighboring ops.",
+        "change_signature": "Kernel generation target. A uses a different kernel for the same op — generate matching variant.",
+        "fix_dispatch": "Integration agent target. Framework adds extra ops (transpose, copy, dtype).",
+        "pending": "Waiting for NCU data to determine bottleneck and action.",
     }
 
     out_path = Path(args.output)
@@ -257,12 +275,13 @@ def main():
 
     n_fw = sum(1 for w in report["workloads"].values() for r in w["regressions"] if r["category"] == "framework")
     n_knb = sum(1 for w in report["workloads"].values() for r in w["regressions"] if r["category"] == "kernel_b")
-    n_sh = sum(1 for w in report["workloads"].values() for r in w["regressions"] if r["category"] == "shared")
-    print(f"\n  Legend:")
-    print(f"    [    FW] Framework — B has extra ops that A doesn't. Fix dispatch path.")
-    print(f"    [  KN-B] B-specific kernel — different kernel than A. NCU target.")
-    print(f"    [SHARED] Same kernel in both backends. Not caused by backend change.")
-    print(f"\n  {n_fw} framework, {n_knb} kernel-B (NCU targets), {n_sh} shared")
+    actions = {}
+    for w in report["workloads"].values():
+        for r in w["regressions"]:
+            a = r.get("action", "?")
+            actions[a] = actions.get(a, 0) + 1
+    print(f"\n  {n_fw} framework, {n_knb} kernel-B (NCU targets)")
+    print(f"  Actions: {', '.join(f'{v} {k}' for k, v in sorted(actions.items()))}")
     print(f"  → {out_path}")
 
 

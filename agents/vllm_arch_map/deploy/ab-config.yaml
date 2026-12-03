@@ -2,15 +2,15 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: arch-map-ab-config
-  namespace: kernel-smith
+  namespace: vllm-arch-map
 data:
   ab_config.json: |
     {
       "gpu": 0,
       "model": "nvidia/Qwen3-30B-A3B-NVFP4",
       "config_a": "cutlass: --linear-backend cutlass",
-      "config_b": "b12x: --linear-backend flashinfer_b12x --moe-backend flashinfer_b12x --enforce-eager",
-      "common_flags": "--trust-remote-code --gpu-memory-utilization 0.8",
+      "config_b": "b12x: --linear-backend flashinfer_b12x --moe-backend flashinfer_b12x ",
+      "common_flags": "--enforce-eager --trust-remote-code --gpu-memory-utilization 0.8",
       "workload": ["prefill:128,1,2"],
       "ncu": true
     }

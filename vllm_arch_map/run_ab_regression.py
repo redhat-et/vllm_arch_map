@@ -12,14 +12,14 @@ Steps:
 Usage:
   python run_ab_regression.py --config ab_config.json -o traces/ab/
 
-python run_ab_regression.py \
-    --model nvidia/Qwen3-30B-A3B-NVFP4 \
-    --config-a "cutlass: --linear-backend cutlass" \
-    --config-b "b12x: --linear-backend flashinfer_b12x --moe-backend flashinfer_b12x --enforce-eager" \
-    --common-flags "--trust-remote-code --gpu-memory-utilization 0.8" \
-    --workload "prefill:1024,1,50" "decode:16,256,50" \
-    --ncu \
-    -o traces/ab/
+  python run_ab_regression.py \
+      --model nvidia/Qwen3-30B-A3B-NVFP4 \
+      --config-a "cutlass: --linear-backend cutlass" \
+      --config-b "b12x: --linear-backend flashinfer_b12x --moe-backend flashinfer_b12x --enforce-eager" \
+      --common-flags "--trust-remote-code --gpu-memory-utilization 0.8" \
+      --workload "prefill:1024,1,50" "decode:16,256,50" \
+      --ncu \
+      -o traces/ab/
 """
 import argparse
 import json
@@ -28,13 +28,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-import os
+
 
 import csv
 
 NCU_METRICS = {
     "sm__throughput.avg.pct_of_peak_sustained_elapsed": "compute_throughput_pct",
     "dram__throughput.avg.pct_of_peak_sustained_elapsed": "memory_throughput_pct",
+    "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed": "memory_throughput_pct",
     "sm__warps_active.avg.pct_of_peak_sustained_active": "achieved_occupancy_pct",
     "gpu__time_duration.sum": "duration_ns",
     "l1tex__throughput.avg.pct_of_peak_sustained_active": "l1_throughput_pct",
@@ -75,6 +76,7 @@ def parse_ncu_csv(csv_path):
             metrics["bottleneck"] = "compute"
     return kernels
 
+
 def run(cmd, desc):
     print(f"\n{'='*60}\n  {desc}\n{'='*60}")
     print(f"  $ {' '.join(cmd[:8])}{'...' if len(cmd) > 8 else ''}")
@@ -83,6 +85,7 @@ def run(cmd, desc):
         print(f"  FAILED (rc={result.returncode})")
         return False
     return True
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
@@ -104,13 +107,8 @@ def main():
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    user_tmp = Path.home() / "tmp"
-    user_tmp.mkdir(parents=True, exist_ok=True)
-    os.environ["TMPDIR"] = str(user_tmp)
-
     # Build shared flags for ab_bench / ab_nsys (same args)
     shared_cmd = ["-o", str(output_dir), "--port", str(args.port)]
-    
     if args.config:
         shared_cmd += ["--config", args.config]
     else:
@@ -236,6 +234,7 @@ def main():
                 elif base:
                     filters.add(base)
             kernel_regex = "|".join(sorted(filters))
+
             model = ab_meta.get("model", args.model)
 
             if args.config:
@@ -252,7 +251,7 @@ def main():
             else:
                 workloads = {"prefill": {"input-len": 1024, "output-len": 1}}
 
-            import shutil
+            import os, shutil
             ncu_path = shutil.which("ncu") or "/usr/local/cuda/bin/ncu"
             venv = os.environ.get("VIRTUAL_ENV", "")
             venv_python = f"{venv}/bin/python" if venv else py
@@ -270,9 +269,7 @@ def main():
                     if isinstance(v, bool) and v:
                         b_flags.append(flag)
                     elif not isinstance(v, bool):
-                        #val = "0.25" if flag == "--gpu-memory-utilization" else str(v)
                         b_flags.extend([flag, str(v)])
-
             elif args.config_b:
                 import shlex
                 parts = args.config_b.split(":", 1)
@@ -280,7 +277,7 @@ def main():
                     b_flags = shlex.split(parts[1].strip())
                 if args.common_flags:
                     b_flags += shlex.split(args.common_flags)
-            print(b_flags)
+
             ncu_profile_script = str(script_dir / "ncu_profile.py")
 
             ncu_t0 = time.time()
@@ -295,20 +292,19 @@ def main():
                 input_len = wl.get("input-len", 1024)
                 output_len = wl.get("output-len", 1)
 
-                ncu_cmd = [
-                    "env",
-                    f"HOME={str(Path.home())}",
+                in_container = Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+                ncu_prefix = [] if in_container else [
+                    "systemd-run", "--user", "--scope", "-p", "MemoryMax=80G",
+                    "sudo", "env",
                     f"PATH={venv}/bin:{os.environ.get('PATH', '')}",
                     f"VIRTUAL_ENV={venv}",
-                    f"HF_HOME={os.environ.get('HF_HOME', str(Path.home() / '.cache/huggingface'))}",
-                    f"TMPDIR={os.environ.get('TMPDIR', '/tmp')}",
                     f"LD_LIBRARY_PATH={os.environ.get('LD_LIBRARY_PATH', '')}",
+                ]
+                ncu_cmd = ncu_prefix + [
                     ncu_path,
                     "--profile-from-start", "0",
                     "--target-processes", "application-only",
                     "--kernel-name", f"regex:{kernel_regex}",
-                    "--launch-skip", "0",
-                    "--launch-count", "10",
                     "--set", "full",
                     "-o", str(ncu_out),
                     venv_python, ncu_profile_script, model,
@@ -335,6 +331,7 @@ def main():
                 print(f"  NCU {wname} took {wl_elapsed/60:.1f} min")
             ncu_total = time.time() - ncu_t0
             print(f"\n  NCU total: {ncu_total/60:.1f} min")
+
             # Attach NCU metrics to report
             ncu_data = {}
             for wname in workloads:
@@ -349,8 +346,76 @@ def main():
                     for kname, metrics in metrics_by_kernel.items():
                         ncu_summary[f"{wname}/{kname[:80]}"] = metrics
                 report["ncu_metrics"] = ncu_summary
-                report_path.write_text(json.dumps(report, indent=2))
                 print(f"\n  NCU metrics added to report ({len(ncu_summary)} kernel profiles)")
+                for key, m in ncu_summary.items():
+                    comp = m.get("compute_throughput_pct", "?")
+                    mem = m.get("memory_throughput_pct", "?")
+                    occ = m.get("achieved_occupancy_pct", "?")
+                    bn = m.get("bottleneck", "?")
+                    short = key.split("/", 1)[-1][:50]
+                    wl = key.split("/", 1)[0]
+                    print(f"    {wl:>8}/{short:<50}  compute={comp}%  mem={mem}%  occ={occ}%  → {bn}")
+
+                # Build base-name index for fuzzy NCU matching
+                # nsys and NCU format template args differently, so match by base name
+                def _ncu_base(name):
+                    s = re.sub(r'^void\s+', '', name)
+                    idx = s.find('<')
+                    if idx > 0:
+                        s = s[:idx]
+                    idx = s.find('(')
+                    if idx > 0:
+                        s = s[:idx]
+                    return s.strip()
+
+                ncu_by_base = {}
+                for key, metrics in ncu_summary.items():
+                    wl, kname = key.split("/", 1)
+                    base = _ncu_base(kname)
+                    ncu_by_base.setdefault(wl, {})[base] = metrics
+
+                def _find_ncu(wname, kernel_full):
+                    kbase = _ncu_base(kernel_full)
+                    wl_bases = ncu_by_base.get(wname, {})
+                    if kbase in wl_bases:
+                        return wl_bases[kbase]
+                    for ncu_base, m in wl_bases.items():
+                        if kbase.startswith(ncu_base) or ncu_base.startswith(kbase):
+                            return m
+                    return None
+
+                # Add action recommendations based on NCU bottleneck
+                for wname, wdata in report.get("workloads", {}).items():
+                    for reg in wdata.get("regressions", []):
+                        if reg.get("category") != "kernel_b":
+                            continue
+                        kfull = reg.get("kernel_full", "")
+                        metrics = _find_ncu(wname, kfull)
+                        if metrics:
+                            reg["ncu"] = metrics
+                            bn = metrics.get("bottleneck", "")
+                            if bn == "latency":
+                                reg["action"] = "fuse"
+                                reg["recommendation"] = "Kernel too small to saturate GPU. Fuse with neighboring ops."
+                            elif bn == "memory":
+                                reg["action"] = "optimize"
+                                reg["recommendation"] = "Memory-bound kernel. Pass to kernel-smith for memory access optimization."
+                            elif bn == "compute":
+                                reg["action"] = "optimize"
+                                reg["recommendation"] = "Compute-bound kernel. Pass to kernel-smith for compute optimization."
+                        else:
+                            reg["action"] = "pending"
+                            reg["recommendation"] = "Waiting for NCU data to determine bottleneck and action."
+
+                report_path.write_text(json.dumps(report, indent=2))
+
+                # Print action summary
+                actions = {}
+                for wdata in report.get("workloads", {}).values():
+                    for reg in wdata.get("regressions", []):
+                        a = reg.get("action", "unknown")
+                        actions[a] = actions.get(a, 0) + 1
+                print(f"\n  Actions: {', '.join(f'{v} {k}' for k, v in sorted(actions.items()))}")
         else:
             print("\n  No B-specific kernels found — skipping NCU")
 
