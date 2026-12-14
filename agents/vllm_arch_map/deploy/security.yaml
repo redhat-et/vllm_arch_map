@@ -3,7 +3,7 @@ kind: ServiceAccount
 metadata:
   name: arch-map-api
   namespace: kernel-smith
-automountServiceAccountToken: false
+automountServiceAccountToken: true
 ---
 # Permit profiling as root with SYS_ADMIN without granting privileged containers
 # or access to the host network, processes, or filesystem.
@@ -37,6 +37,7 @@ seccompProfiles:
 volumes:
   - configMap
   - emptyDir
+  - persistentVolumeClaim
   - projected
   - secret
   - downwardAPI
@@ -53,6 +54,15 @@ rules:
     resources: [securitycontextconstraints]
     resourceNames: [arch-map-profiler]
     verbs: [use]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create, get, list, watch, delete]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

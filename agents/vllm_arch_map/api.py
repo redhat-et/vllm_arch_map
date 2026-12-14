@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Stdlib-only REST API wrapper for vllm_arch_map/run_ab_regression.py."""
+"""REST API for vllm_arch_map — spawns GPU containers/Jobs on demand.
+
+Backends:
+  BACKEND=docker  — docker run per job, GPU released on exit
+  BACKEND=k8s     — kubectl/oc Job per job, GPU released on completion
+  BACKEND=local   — subprocess on this machine (legacy, holds GPU)
+"""
 
 import json
 import os
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -14,12 +21,19 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
+BACKEND = os.getenv("BACKEND", "local")
+CONTAINER_IMAGE = os.getenv("CONTAINER_IMAGE", "arch-map-api:latest")
+K8S_NAMESPACE = os.getenv("K8S_NAMESPACE", "kernel-smith")
+K8S_CLI = os.getenv("K8S_CLI", "oc")
+DOCKER_CLI = os.getenv("DOCKER_CLI", "sudo docker")
+
 VLLM_VENV = os.getenv("VLLM_VENV", "/opt/vllm")
 PYTHON_BIN = os.getenv("VLLM_PYTHON_BIN", f"{VLLM_VENV}/bin/python")
 ARCH_MAP_DIR = Path(os.getenv("ARCH_MAP_DIR", "/opt/vllm_arch_map"))
 RUN_SCRIPT = Path(os.getenv("MODEL_ARCH_MAP_SCRIPT", str(ARCH_MAP_DIR / "run_ab_regression.py")))
 OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "/work/out"))
 AB_CONFIG_PATH = Path(os.getenv("AB_CONFIG", "/opt/arch-map-api/ab_config.json"))
+HF_CACHE = os.getenv("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
 HOST = os.getenv("API_HOST", "0.0.0.0")
 PORT = int(os.getenv("API_PORT", "8080"))
 
@@ -52,51 +66,257 @@ def load_default_config() -> Dict[str, Any]:
     return dict(DEFAULT_AB_CONFIG)
 
 
+def _build_runner_args(params: Dict[str, Any], out_dir: str) -> List[str]:
+    args = [
+        "--model", str(params["model"]),
+        "--config-a", str(params["config_a"]),
+        "--config-b", str(params["config_b"]),
+        "--common-flags", str(params["common_flags"]),
+        "--workload",
+    ]
+    wl = params.get("workload", ["prefill:128,1,2"])
+    if isinstance(wl, str):
+        args.append(wl)
+    else:
+        args.extend(str(w) for w in wl)
+    args.extend(["-o", out_dir])
+    if params.get("ncu", True):
+        args.append("--ncu")
+    return args
+
+
+# ---------------------------------------------------------------------------
+# Backends
+# ---------------------------------------------------------------------------
+
+class LocalRunner:
+    """Legacy: run as subprocess on this machine (holds GPU)."""
+
+    def start(self, job_id: str, params: Dict[str, Any], job_out_dir: Path, log_path: Path) -> None:
+        cmd = [PYTHON_BIN, str(RUN_SCRIPT)] + _build_runner_args(params, str(job_out_dir))
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = str(params.get("gpu", 0))
+        env.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+        with log_path.open("w", encoding="utf-8") as lf:
+            proc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env, cwd=str(ARCH_MAP_DIR), check=False)
+        self._return_code = proc.returncode
+
+    @property
+    def return_code(self) -> int:
+        return self._return_code
+
+    def get_logs(self, job_id: str, log_path: Path, tail: int) -> str:
+        if not log_path.exists():
+            return ""
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-tail:])
+
+
+class DockerRunner:
+    """Spawn a docker container per job. GPU released when container exits."""
+
+    def start(self, job_id: str, params: Dict[str, Any], job_out_dir: Path, log_path: Path) -> None:
+        gpu = params.get("gpu", 0)
+        runner_args = _build_runner_args(params, "/work/out/" + job_id)
+        container_name = f"archmap-{job_id}"
+
+        cmd_parts = DOCKER_CLI.split() + [
+            "run", "--rm",
+            "--name", container_name,
+            "--user", "0",
+            "--runtime", "nvidia",
+            "--gpus", f'"device={gpu}"',
+            "--ipc=host",
+            "--cap-add=SYS_ADMIN",
+            "--entrypoint", "/usr/bin/python3",
+            "-v", f"{job_out_dir}:/work/out/{job_id}",
+            "-v", f"{HF_CACHE}:/work/.cache/huggingface",
+            "-e", "HF_HOME=/work/.cache/huggingface",
+            CONTAINER_IMAGE,
+            "/opt/vllm_arch_map/vllm_arch_map/run_ab_regression.py",
+        ] + runner_args
+
+        with log_path.open("w", encoding="utf-8") as lf:
+            lf.write(f"$ {' '.join(cmd_parts)}\n\n")
+            lf.flush()
+            proc = subprocess.run(cmd_parts, stdout=lf, stderr=subprocess.STDOUT, check=False)
+        self._return_code = proc.returncode
+
+    @property
+    def return_code(self) -> int:
+        return self._return_code
+
+    def get_logs(self, job_id: str, log_path: Path, tail: int) -> str:
+        if not log_path.exists():
+            return ""
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-tail:])
+
+
+class K8sRunner:
+    """Create a K8s/OpenShift Job per profiling run. GPU released on completion."""
+
+    def start(self, job_id: str, params: Dict[str, Any], job_out_dir: Path, log_path: Path) -> None:
+        runner_args = _build_runner_args(params, f"/work/out/{job_id}")
+        job_manifest = {
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {
+                "name": job_id,
+                "namespace": K8S_NAMESPACE,
+                "labels": {"app": "arch-map-runner", "job-id": job_id},
+            },
+            "spec": {
+                "backoffLimit": 0,
+                "ttlSecondsAfterFinished": 3600,
+                "template": {
+                    "metadata": {"labels": {"app": "arch-map-runner", "job-id": job_id}},
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "serviceAccountName": "arch-map-api",
+                        "tolerations": [{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}],
+                        "imagePullSecrets": [{"name": "kernel-smith-vllm-arch-map-pull-secret"}],
+                        "securityContext": {"runAsNonRoot": False, "seccompProfile": {"type": "RuntimeDefault"}},
+                        "containers": [{
+                            "name": "runner",
+                            "image": CONTAINER_IMAGE,
+                            "command": ["/usr/bin/python3", "/opt/vllm_arch_map/vllm_arch_map/run_ab_regression.py"] + runner_args,
+                            "resources": {
+                                "requests": {"cpu": "2", "memory": "16Gi", "nvidia.com/gpu": "1"},
+                                "limits": {"cpu": "8", "memory": "64Gi", "nvidia.com/gpu": "1"},
+                            },
+                            "securityContext": {
+                                "runAsUser": 0,
+                                "allowPrivilegeEscalation": True,
+                                "readOnlyRootFilesystem": False,
+                                "capabilities": {"drop": ["ALL"], "add": ["SYS_ADMIN"]},
+                            },
+                            "volumeMounts": [
+                                {"name": "out", "mountPath": "/work/out"},
+                                {"name": "dshm", "mountPath": "/dev/shm"},
+                            ],
+                        }],
+                        "volumes": [
+                            {"name": "out", "persistentVolumeClaim": {"claimName": "arch-map-out"}},
+                            {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "8Gi"}},
+                        ],
+                    },
+                },
+            },
+        }
+
+        manifest_path = job_out_dir / "job.json"
+        manifest_path.write_text(json.dumps(job_manifest, indent=2))
+
+        with log_path.open("w", encoding="utf-8") as lf:
+            lf.write(f"Creating K8s Job {job_id}\n")
+            lf.flush()
+            proc = subprocess.run(
+                [K8S_CLI, "apply", "-f", str(manifest_path)],
+                stdout=lf, stderr=subprocess.STDOUT, check=False,
+            )
+            if proc.returncode != 0:
+                self._return_code = proc.returncode
+                return
+
+            lf.write(f"\nWaiting for Job {job_id} to complete...\n")
+            lf.flush()
+            wait_proc = subprocess.run(
+                [K8S_CLI, "wait", f"job/{job_id}", "-n", K8S_NAMESPACE,
+                 "--for=condition=complete", "--timeout=3600s"],
+                stdout=lf, stderr=subprocess.STDOUT, check=False,
+            )
+
+            lf.write(f"\nFetching pod logs...\n")
+            lf.flush()
+            subprocess.run(
+                [K8S_CLI, "logs", f"job/{job_id}", "-n", K8S_NAMESPACE],
+                stdout=lf, stderr=subprocess.STDOUT, check=False,
+            )
+
+            if wait_proc.returncode != 0:
+                status = subprocess.run(
+                    [K8S_CLI, "get", f"job/{job_id}", "-n", K8S_NAMESPACE,
+                     "-o", "jsonpath={.status.conditions[*].type}"],
+                    capture_output=True, text=True, check=False,
+                )
+                if "Failed" in status.stdout:
+                    self._return_code = 1
+                else:
+                    self._return_code = wait_proc.returncode
+            else:
+                self._return_code = 0
+
+    @property
+    def return_code(self) -> int:
+        return self._return_code
+
+    def get_logs(self, job_id: str, log_path: Path, tail: int) -> str:
+        if log_path.exists():
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            local_logs = lines[-tail:]
+        else:
+            local_logs = []
+
+        try:
+            result = subprocess.run(
+                [K8S_CLI, "logs", f"job/{job_id}", "-n", K8S_NAMESPACE, "--tail", str(tail)],
+                capture_output=True, text=True, check=False, timeout=10,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout
+        except Exception:
+            pass
+
+        return "\n".join(local_logs)
+
+
+VALID_JOB_TYPES = {"ab-regression"}
+
+
+def _get_runner():
+    if BACKEND == "docker":
+        return DockerRunner()
+    elif BACKEND in ("k8s", "openshift"):
+        return K8sRunner()
+    else:
+        return LocalRunner()
+
+
+# ---------------------------------------------------------------------------
+# Job Manager
+# ---------------------------------------------------------------------------
+
 class JobManager:
     def __init__(self) -> None:
         self.jobs: Dict[str, Dict[str, Any]] = {}
         self._state_lock = threading.Lock()
-        self._gpu_locks: Dict[int, threading.Lock] = {}
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    def _get_gpu_lock(self, gpu: int) -> threading.Lock:
-        with self._state_lock:
-            if gpu not in self._gpu_locks:
-                self._gpu_locks[gpu] = threading.Lock()
-            return self._gpu_locks[gpu]
+    def submit(self, job_type: str, overrides: Dict[str, Any], job_id: Optional[str] = None) -> Dict[str, Any]:
+        if job_type not in VALID_JOB_TYPES:
+            raise ValueError(f"Unknown job_type: {job_type}. Valid: {', '.join(VALID_JOB_TYPES)}")
 
-    def build_command(self, params: Dict[str, Any], job_out_dir: Path) -> List[str]:
-        cmd = [
-            PYTHON_BIN,
-            str(RUN_SCRIPT),
-            "--model", str(params["model"]),
-            "--config-a", str(params["config_a"]),
-            "--config-b", str(params["config_b"]),
-            "--common-flags", str(params["common_flags"]),
-            "--workload", *([str(params["workload"])] if isinstance(params.get("workload"), str) else [str(w) for w in params.get("workload", ["prefill:128,1,2"])]),
-            "-o", str(job_out_dir),
-        ]
-        if params.get("ncu", True):
-            cmd.append("--ncu")
-        return cmd
+        if job_id:
+            with self._state_lock:
+                if job_id in self.jobs:
+                    return self.jobs[job_id]
+        else:
+            job_id = f"ab_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
 
-    def submit(self, overrides: Dict[str, Any]) -> Dict[str, Any]:
         params = load_default_config()
         params.update({k: v for k, v in overrides.items() if v is not None})
 
-        gpu = int(params.get("gpu", 0))
-        job_id = f"ab_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         job_out_dir = OUTPUT_DIR / job_id
         job_out_dir.mkdir(parents=True, exist_ok=True)
         log_path = job_out_dir / "runner.log"
-        cmd = self.build_command(params, job_out_dir)
 
         record: Dict[str, Any] = {
             "job_id": job_id,
+            "job_type": job_type,
             "status": "queued",
-            "gpu": gpu,
+            "backend": BACKEND,
             "params": params,
-            "command": cmd,
             "output_dir": str(job_out_dir),
             "log_file": str(log_path),
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -115,38 +335,25 @@ class JobManager:
     def _run_worker(self, job_id: str) -> None:
         with self._state_lock:
             record = self.jobs[job_id]
-        gpu_lock = self._get_gpu_lock(record["gpu"])
+            record["status"] = "running"
+            record["started_at"] = datetime.now(timezone.utc).isoformat()
 
-        with gpu_lock:
+        runner = _get_runner()
+        job_out_dir = Path(record["output_dir"])
+        log_path = Path(record["log_file"])
+
+        try:
+            runner.start(job_id, record["params"], job_out_dir, log_path)
             with self._state_lock:
-                record["status"] = "running"
-                record["started_at"] = datetime.now(timezone.utc).isoformat()
-
-            env = os.environ.copy()
-            env["CUDA_VISIBLE_DEVICES"] = str(record["gpu"])
-            env.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-
-            log_path = Path(record["log_file"])
-            try:
-                with log_path.open("w", encoding="utf-8") as lf:
-                    proc = subprocess.run(
-                        record["command"],
-                        stdout=lf,
-                        stderr=subprocess.STDOUT,
-                        env=env,
-                        cwd=str(ARCH_MAP_DIR),
-                        check=False,
-                    )
-                with self._state_lock:
-                    record["return_code"] = proc.returncode
-                    record["status"] = "succeeded" if proc.returncode == 0 else "failed"
-            except Exception as exc:
-                with self._state_lock:
-                    record["error"] = str(exc)
-                    record["status"] = "failed"
-            finally:
-                with self._state_lock:
-                    record["finished_at"] = datetime.now(timezone.utc).isoformat()
+                record["return_code"] = runner.return_code
+                record["status"] = "succeeded" if runner.return_code == 0 else "failed"
+        except Exception as exc:
+            with self._state_lock:
+                record["error"] = str(exc)
+                record["status"] = "failed"
+        finally:
+            with self._state_lock:
+                record["finished_at"] = datetime.now(timezone.utc).isoformat()
 
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         with self._state_lock:
@@ -156,6 +363,13 @@ class JobManager:
     def list_jobs(self) -> List[Dict[str, Any]]:
         with self._state_lock:
             return [dict(j) for j in self.jobs.values()]
+
+    def get_logs(self, job_id: str, tail: int = 200) -> str:
+        rec = self.get_job(job_id)
+        if not rec:
+            return ""
+        runner = _get_runner()
+        return runner.get_logs(job_id, Path(rec["log_file"]), tail)
 
     def zip_traces(self, job_id: str) -> Path:
         rec = self.get_job(job_id)
@@ -168,6 +382,10 @@ class JobManager:
 
 MANAGER = JobManager()
 
+
+# ---------------------------------------------------------------------------
+# HTTP Handler
+# ---------------------------------------------------------------------------
 
 class APIHandler(BaseHTTPRequestHandler):
     def _send_json(self, code: int, payload: Any) -> None:
@@ -198,61 +416,65 @@ class APIHandler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         query = parse_qs(parsed.query)
 
-        if path == "/health":
+        if path == "/v1/healthz":
             self._send_json(HTTPStatus.OK, {
                 "status": "ok",
-                "python_bin": PYTHON_BIN,
-                "python_exists": Path(PYTHON_BIN).exists(),
-                "script": str(RUN_SCRIPT),
-                "script_exists": RUN_SCRIPT.exists(),
-                "ncu_path": shutil.which("ncu"),
+                "backend": BACKEND,
+                "container_image": CONTAINER_IMAGE,
                 "output_dir": str(OUTPUT_DIR),
             })
             return
 
-        if path == "/config":
+        if path == "/v1/config":
             self._send_json(HTTPStatus.OK, load_default_config())
             return
 
-        if path == "/jobs":
+        if path == "/v1/jobs":
             self._send_json(HTTPStatus.OK, {"jobs": MANAGER.list_jobs()})
             return
 
-        if path.startswith("/jobs/"):
+        if path.startswith("/v1/status/"):
             parts = path.split("/")
-            job_id = parts[2]
-            job = MANAGER.get_job(job_id)
-            if not job:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Job {job_id} not found"})
-                return
-
-            if len(parts) == 3:
+            if len(parts) >= 4:
+                job_id = parts[3]
+                job = MANAGER.get_job(job_id)
+                if not job:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Job {job_id} not found"})
+                    return
                 self._send_json(HTTPStatus.OK, job)
                 return
 
-            if len(parts) == 4 and parts[3] == "logs":
-                tail = int(query.get("tail", ["200"])[0])
-                log_path = Path(job["log_file"])
-                if not log_path.exists():
-                    self._send_text(HTTPStatus.OK, "")
+        if path.startswith("/v1/jobs/"):
+            parts = path.split("/")
+            if len(parts) >= 4:
+                job_id = parts[3]
+                job = MANAGER.get_job(job_id)
+                if not job:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Job {job_id} not found"})
                     return
-                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                self._send_text(HTTPStatus.OK, "\n".join(lines[-tail:]))
-                return
 
-            if len(parts) == 4 and parts[3] == "trace":
-                if job["status"] in ("queued", "running"):
-                    self._send_json(HTTPStatus.CONFLICT, {"error": f"Job is {job['status']}"})
+                if len(parts) == 4:
+                    self._send_json(HTTPStatus.OK, job)
                     return
-                zip_path = MANAGER.zip_traces(job_id)
-                data = zip_path.read_bytes()
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "application/zip")
-                self.send_header("Content-Disposition", f'attachment; filename="{zip_path.name}"')
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-                return
+
+                if len(parts) == 5 and parts[4] == "logs":
+                    tail = int(query.get("tail", ["200"])[0])
+                    self._send_text(HTTPStatus.OK, MANAGER.get_logs(job_id, tail))
+                    return
+
+                if len(parts) == 5 and parts[4] == "trace":
+                    if job["status"] in ("queued", "running"):
+                        self._send_json(HTTPStatus.CONFLICT, {"error": f"Job is {job['status']}"})
+                        return
+                    zip_path = MANAGER.zip_traces(job_id)
+                    data = zip_path.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Disposition", f'attachment; filename="{zip_path.name}"')
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
@@ -266,7 +488,7 @@ class APIHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid JSON: {exc}"})
             return
 
-        if path == "/config":
+        if path == "/v1/config":
             cfg = load_default_config()
             cfg.update(body)
             AB_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -274,8 +496,20 @@ class APIHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, cfg)
             return
 
-        if path == "/jobs/ab-regression":
-            job = MANAGER.submit(body)
+        if path == "/v1/execute":
+            job_type = body.pop("job_type", "ab-regression")
+            job_id = body.pop("job_id", None)
+            if job_type not in VALID_JOB_TYPES:
+                self._send_json(HTTPStatus.BAD_REQUEST, {
+                    "error": f"Unknown job_type: {job_type}",
+                    "valid": sorted(VALID_JOB_TYPES),
+                })
+                return
+            try:
+                job = MANAGER.submit(job_type, body, job_id=job_id)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
             self._send_json(HTTPStatus.ACCEPTED, job)
             return
 
@@ -288,5 +522,5 @@ class APIHandler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     load_default_config()
     server = ThreadingHTTPServer((HOST, PORT), APIHandler)
-    print(f"arch-map-api listening on http://{HOST}:{PORT}", flush=True)
+    print(f"arch-map-api listening on http://{HOST}:{PORT}  backend={BACKEND}", flush=True)
     server.serve_forever()

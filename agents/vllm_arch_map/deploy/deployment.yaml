@@ -14,50 +14,32 @@ spec:
       serviceAccountName: arch-map-api
       imagePullSecrets:
         - name: kernel-smith-vllm-arch-map-pull-secret
-      automountServiceAccountToken: false
-      tolerations:
-        - key: nvidia.com/gpu
-          operator: Exists
-          effect: NoSchedule
-      securityContext:
-        runAsNonRoot: false
-        seccompProfile: {type: RuntimeDefault}
       containers:
         - name: api
           image: arch-map-api:latest
           imagePullPolicy: Always
           ports: [{name: http, containerPort: 8080}]
+          env:
+            - {name: BACKEND, value: k8s}
+            - {name: CONTAINER_IMAGE, value: arch-map-api:latest}
+            - {name: K8S_NAMESPACE, value: kernel-smith}
+            - {name: K8S_CLI, value: oc}
           envFrom:
             - configMapRef: {name: arch-map-config}
-          readinessProbe: {httpGet: {path: /health, port: http}, initialDelaySeconds: 5}
-          livenessProbe: {httpGet: {path: /health, port: http}, initialDelaySeconds: 20}
+          readinessProbe: {httpGet: {path: /v1/healthz, port: http}, initialDelaySeconds: 5}
+          livenessProbe: {httpGet: {path: /v1/healthz, port: http}, initialDelaySeconds: 10}
           resources:
-            requests: {cpu: "2", memory: 16Gi, nvidia.com/gpu: "1"}
-            limits: {cpu: "8", memory: 64Gi, nvidia.com/gpu: "1"}
-          securityContext:
-            runAsUser: 0
-            allowPrivilegeEscalation: true
-            readOnlyRootFilesystem: false
-            capabilities:
-              drop: [ALL]
-              add: [SYS_ADMIN]
+            requests: {cpu: 500m, memory: 256Mi}
+            limits: {cpu: "1", memory: 512Mi}
           volumeMounts:
             - {name: out, mountPath: /work/out}
-            - {name: tmp, mountPath: /tmp}
-            - {name: dshm, mountPath: /dev/shm}
             - name: ab-config
               mountPath: /opt/arch-map-api/ab_config.json
               subPath: ab_config.json
               readOnly: true
       volumes:
         - name: out
-          emptyDir: {sizeLimit: 40Gi}
-        - name: tmp
-          emptyDir: {}
-        - name: dshm
-          emptyDir:
-            medium: Memory
-            sizeLimit: 8Gi
+          persistentVolumeClaim: {claimName: arch-map-out}
         - name: ab-config
           configMap: {name: arch-map-ab-config}
 ---
