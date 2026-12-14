@@ -160,45 +160,56 @@ DCGM_LABEL = os.getenv("DCGM_LABEL", "app=nvidia-dcgm")
 class K8sRunner:
     """Create a K8s/OpenShift Job per profiling run. GPU released on completion."""
 
-    def _dcgm_pause(self, lf) -> Optional[str]:
-        """Pause DCGM profiling. Returns the DCGM pod name for resume, or None."""
+    def _dcgm_pods(self) -> List[str]:
+        """List all DCGM pod names."""
         try:
             result = subprocess.run(
                 [K8S_CLI, "get", "pods", "-n", DCGM_NAMESPACE,
-                 "-l", DCGM_LABEL, "-o", "jsonpath={.items[0].metadata.name}"],
+                 "-l", DCGM_LABEL,
+                 "-o", "jsonpath={.items[*].metadata.name}"],
                 capture_output=True, text=True, check=False, timeout=10,
             )
-            dcgm_pod = result.stdout.strip()
-            if not dcgm_pod:
-                lf.write("No DCGM pod found — skipping pause\n")
-                lf.flush()
-                return None
-            lf.write(f"Pausing DCGM on {dcgm_pod}...\n")
-            lf.flush()
-            subprocess.run(
-                [K8S_CLI, "exec", dcgm_pod, "-n", DCGM_NAMESPACE,
-                 "--", "dcgmi", "profile", "--pause"],
-                stdout=lf, stderr=subprocess.STDOUT, check=False, timeout=30,
-            )
-            return dcgm_pod
-        except Exception as exc:
-            lf.write(f"DCGM pause failed: {exc}\n")
-            lf.flush()
-            return None
+            return result.stdout.strip().split() if result.stdout.strip() else []
+        except Exception:
+            return []
 
-    def _dcgm_resume(self, dcgm_pod: str, lf) -> None:
-        """Resume DCGM profiling."""
-        try:
-            lf.write(f"\nResuming DCGM on {dcgm_pod}...\n")
+    def _dcgm_pause(self, lf) -> List[str]:
+        """Pause DCGM profiling on all GPU nodes. Returns pod names for resume."""
+        pods = self._dcgm_pods()
+        if not pods:
+            lf.write("No DCGM pods found — skipping pause\n")
             lf.flush()
-            subprocess.run(
-                [K8S_CLI, "exec", dcgm_pod, "-n", DCGM_NAMESPACE,
-                 "--", "dcgmi", "profile", "--resume"],
-                stdout=lf, stderr=subprocess.STDOUT, check=False, timeout=30,
-            )
-        except Exception as exc:
-            lf.write(f"DCGM resume failed: {exc}\n")
+            return []
+        for pod in pods:
+            lf.write(f"Pausing DCGM on {pod}...\n")
             lf.flush()
+            try:
+                subprocess.run(
+                    [K8S_CLI, "exec", pod, "-n", DCGM_NAMESPACE,
+                     "-c", "nvidia-dcgm-ctr",
+                     "--", "dcgmi", "profile", "--pause"],
+                    stdout=lf, stderr=subprocess.STDOUT, check=False, timeout=30,
+                )
+            except Exception as exc:
+                lf.write(f"  pause failed on {pod}: {exc}\n")
+                lf.flush()
+        return pods
+
+    def _dcgm_resume(self, pods: List[str], lf) -> None:
+        """Resume DCGM profiling on all GPU nodes."""
+        for pod in pods:
+            try:
+                lf.write(f"\nResuming DCGM on {pod}...\n")
+                lf.flush()
+                subprocess.run(
+                    [K8S_CLI, "exec", pod, "-n", DCGM_NAMESPACE,
+                     "-c", "nvidia-dcgm-ctr",
+                     "--", "dcgmi", "profile", "--resume"],
+                    stdout=lf, stderr=subprocess.STDOUT, check=False, timeout=30,
+                )
+            except Exception as exc:
+                lf.write(f"  resume failed on {pod}: {exc}\n")
+                lf.flush()
 
     def start(self, job_id: str, params: Dict[str, Any], job_out_dir: Path, log_path: Path) -> None:
         runner_args = _build_runner_args(params, f"/work/out/{job_id}")
@@ -251,10 +262,10 @@ class K8sRunner:
         manifest_path = job_out_dir / "job.json"
         manifest_path.write_text(json.dumps(job_manifest, indent=2))
 
-        dcgm_pod = None
+        dcgm_pods: List[str] = []
         with log_path.open("w", encoding="utf-8") as lf:
             if params.get("ncu", False):
-                dcgm_pod = self._dcgm_pause(lf)
+                dcgm_pods = self._dcgm_pause(lf)
 
             lf.write(f"Creating K8s Job {job_id}\n")
             lf.flush()
@@ -263,8 +274,8 @@ class K8sRunner:
                 stdout=lf, stderr=subprocess.STDOUT, check=False,
             )
             if proc.returncode != 0:
-                if dcgm_pod:
-                    self._dcgm_resume(dcgm_pod, lf)
+                if dcgm_pods:
+                    self._dcgm_resume(dcgm_pods, lf)
                 self._return_code = proc.returncode
                 return
 
@@ -306,8 +317,8 @@ class K8sRunner:
                 stdout=lf, stderr=subprocess.STDOUT, check=False,
             )
 
-            if dcgm_pod:
-                self._dcgm_resume(dcgm_pod, lf)
+            if dcgm_pods:
+                self._dcgm_resume(dcgm_pods, lf)
 
     @property
     def return_code(self) -> int:
