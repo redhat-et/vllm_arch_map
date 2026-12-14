@@ -4,9 +4,9 @@ namespace: kernel-smith
 resources:
   - namespace.yaml
   - security.yaml
-  - secret.quay.yaml
   - configmap.yaml
   - ab-config.yaml
+  - pvc.yaml
   - deployment.yaml
   - route.yaml
 replacements:

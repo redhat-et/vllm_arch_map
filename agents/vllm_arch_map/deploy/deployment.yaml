@@ -23,7 +23,7 @@ spec:
             - {name: BACKEND, value: k8s}
             - {name: CONTAINER_IMAGE, value: arch-map-api:latest}
             - {name: K8S_NAMESPACE, value: kernel-smith}
-            - {name: K8S_CLI, value: oc}
+            - {name: K8S_CLI, value: kubectl}
           envFrom:
             - configMapRef: {name: arch-map-config}
           readinessProbe: {httpGet: {path: /v1/healthz, port: http}, initialDelaySeconds: 5}

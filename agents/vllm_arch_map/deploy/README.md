@@ -1,13 +1,18 @@
 # OpenShift deployment
 
 This Kustomize bundle deploys the profiling REST API in `kernel-smith`.
+The API server is lightweight (no GPU, no root) and spawns K8s Jobs on demand
+for GPU profiling. Each Job pulls the container image, runs the profiler,
+writes results to a shared PVC, and exits — releasing the GPU when done.
+
 An administrator must install the cluster-scoped `arch-map-profiler` SCC.
 The SCC permits UID 0 and `SYS_ADMIN` only through a RoleBinding for the
 dedicated `arch-map-api` service account; it does not permit privileged
 containers, host namespaces, host ports, or host filesystem mounts. The
 namespace allows the privileged Pod Security standard because `SYS_ADMIN`
 exceeds baseline; the SCC supplies the narrower admission restrictions.
-The application does not mount a Kubernetes API token.
+The service account mounts an API token so the API server can create and
+monitor Jobs.
 
 > **Security notes:**
 >
@@ -16,10 +21,10 @@ The application does not mount a Kubernetes API token.
 >   without adding authentication (e.g. OAuth proxy or network policy).
 > - **No TLS** — the Route serves plaintext HTTP. Add `tls.termination: edge`
 >   for production use.
-> - **Elevated privileges** — the container runs as UID 0 with `SYS_ADMIN`.
+> - **Elevated privileges** — spawned Job pods run as UID 0 with `SYS_ADMIN`.
 >   This is intentionally required by Nsight Compute (NCU) for GPU kernel
 >   profiling. The dedicated SCC restricts this to the `arch-map-api` service
->   account only.
+>   account only. The API server itself runs without elevated privileges.
 
 Before deploying:
 
@@ -35,8 +40,10 @@ Before deploying:
   hardware. The supplied NVFP4 / `flashinfer_b12x` example requires compatible
   Blackwell hardware (the b12x backend targets SM120+).
 - Ensure a GPU node has capacity for one `nvidia.com/gpu`, 2 CPU cores, and
-  16 GiB requested system memory. The Deployment tolerates the standard
+  16 GiB requested system memory. Spawned Jobs tolerate the standard
   `nvidia.com/gpu:NoSchedule` taint.
+- The PVC `arch-map-out` (40 GiB, `pvc.yaml`) stores job outputs. Both the
+  API server and spawned Jobs mount it at `/work/out`.
 
 From the repository root, the deployment command is:
 
@@ -45,8 +52,20 @@ oc apply -k agents/vllm_arch_map/deploy/
 ```
 
 `AB_CONFIG` is mounted read-only from a ConfigMap. Change defaults through the
-ConfigMap; the API's `POST /config` endpoint cannot write this mount. Job outputs
-use `emptyDir` and are lost when the Pod is replaced.
+ConfigMap; the API's `POST /v1/config` endpoint cannot write this mount. Job
+outputs persist on the PVC across pod restarts.
+
+## API contract
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/v1/healthz` | GET | Liveness/readiness probe |
+| `/v1/status/<job_id>` | GET | Poll job state |
+| `/v1/execute` | POST | Submit a job (`job_type`, optional `job_id` for idempotency) |
+| `/v1/config` | GET/POST | Read or update default config |
+| `/v1/jobs` | GET | List all jobs |
+| `/v1/jobs/<job_id>/logs` | GET | Tail job logs |
+| `/v1/jobs/<job_id>/trace` | GET | Download trace archive (zip) |
 
 ## Operations playbook
 
@@ -73,25 +92,23 @@ oc rollout status deployment/arch-map-api -n kernel-smith --timeout=15m
 ### Verify health
 
 ```bash
-curl -s http://$(oc get route arch-map-api -n kernel-smith -o jsonpath='{.spec.host}')/health | python3 -m json.tool
+HOST=$(oc get route arch-map-api -n kernel-smith -o jsonpath='{.spec.host}')
+curl -s http://$HOST/v1/healthz | python3 -m json.tool
 ```
 
-Confirm `python_exists: true` and `script_exists: true`.
+Confirm `"status": "ok"` and `"backend": "k8s"`.
 
 ### Pause DCGM (required for NCU profiling)
 
-DCGM holds the GPU profiling hardware and blocks NCU. Pause it on the node
-running your pod before submitting a job with `"ncu": true`.
+DCGM holds the GPU profiling hardware and blocks NCU. Pause it on the GPU node
+before submitting a job with `"ncu": true`.
 
 ```bash
-# Find your pod's node
-oc get pod -n kernel-smith -l app=arch-map-api -o wide
-
-# Find the DCGM pod on that same node
+# Find GPU nodes with DCGM pods
 oc get pods -n nvidia-gpu-operator -l app=nvidia-dcgm -o wide
 
-# Pause profiling on the matching DCGM pod
-oc exec -n nvidia-gpu-operator <dcgm-pod-on-your-node> -- dcgmi profile --pause
+# Pause profiling on the target node's DCGM pod
+oc exec -n nvidia-gpu-operator <dcgm-pod-on-gpu-node> -- dcgmi profile --pause
 ```
 
 ### Submit a job
@@ -99,22 +116,22 @@ oc exec -n nvidia-gpu-operator <dcgm-pod-on-your-node> -- dcgmi profile --pause
 ```bash
 HOST=$(oc get route arch-map-api -n kernel-smith -o jsonpath='{.spec.host}')
 
-curl -s -X POST http://$HOST/jobs/ab-regression \
+curl -s -X POST http://$HOST/v1/execute \
   -H 'Content-Type: application/json' \
-  -d '{}' | python3 -m json.tool
+  -d '{"job_type": "ab-regression"}' | python3 -m json.tool
 ```
 
 ### Monitor
 
 ```bash
 # Check job status
-curl -s http://$HOST/jobs/<job_id> | python3 -m json.tool
+curl -s http://$HOST/v1/status/<job_id> | python3 -m json.tool
 
-# Tail logs live from the pod
-oc exec -n kernel-smith deployment/arch-map-api -- tail -f /work/out/<job_id>/runner.log
+# Tail logs via API (last 20 lines)
+curl -s "http://$HOST/v1/jobs/<job_id>/logs?tail=20"
 
-# Or via API (last 20 lines)
-curl -s "http://$HOST/jobs/<job_id>/logs?tail=20"
+# Or watch the K8s Job directly
+oc -n kernel-smith logs job/<job_id> -f
 ```
 
 ### Update config (no rebuild needed)
@@ -141,8 +158,10 @@ oc delete -k agents/vllm_arch_map/deploy/
 ### Notes
 
 - Use `http://` not `https://` — the route has no TLS configured.
-- Job outputs are on `emptyDir` — they are lost when the pod is replaced.
+- Job outputs persist on the `arch-map-out` PVC across pod restarts.
 - The image uses `imagePullPolicy: Always`, so a rollout restart pulls the
   latest tag.
 - DCGM pause only lasts until the DCGM pod restarts — if the node reboots,
   pause again.
+- The API server does not need a GPU — it creates K8s Jobs that request GPUs
+  and release them on completion.
