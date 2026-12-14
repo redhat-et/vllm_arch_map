@@ -251,7 +251,7 @@ class K8sRunner:
                             ],
                         }],
                         "volumes": [
-                            {"name": "out", "emptyDir": {"sizeLimit": "40Gi"}},
+                            {"name": "out", "persistentVolumeClaim": {"claimName": "arch-map-out"}},
                             {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "8Gi"}},
                         ],
                     },

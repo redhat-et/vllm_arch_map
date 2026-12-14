@@ -39,7 +39,7 @@ spec:
               readOnly: true
       volumes:
         - name: out
-          persistentVolumeClaim: {claimName: arch-map-out}
+          emptyDir: {}
         - name: ab-config
           configMap: {name: arch-map-ab-config}
 ---
