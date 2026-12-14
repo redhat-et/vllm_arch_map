@@ -300,17 +300,25 @@ class K8sRunner:
             )
             log_proc.wait()
 
-            status = subprocess.run(
-                [K8S_CLI, "get", f"job/{job_id}", "-n", K8S_NAMESPACE,
-                 "-o", "jsonpath={.status.conditions[*].type}"],
-                capture_output=True, text=True, check=False,
-            )
+            for _ in range(12):
+                status = subprocess.run(
+                    [K8S_CLI, "get", f"job/{job_id}", "-n", K8S_NAMESPACE,
+                     "-o", "jsonpath={.status.conditions[*].type}"],
+                    capture_output=True, text=True, check=False,
+                )
+                if "Complete" in status.stdout or "Failed" in status.stdout:
+                    break
+                time.sleep(5)
+
             if "Complete" in status.stdout:
                 self._return_code = 0
+                lf.write(f"\nJob {job_id} completed successfully.\n")
             else:
                 self._return_code = 1
+                lf.write(f"\nJob {job_id} failed.\n")
+            lf.flush()
 
-            lf.write(f"\nDeleting Job {job_id}...\n")
+            lf.write(f"Deleting Job {job_id}...\n")
             lf.flush()
             subprocess.run(
                 [K8S_CLI, "delete", f"job/{job_id}", "-n", K8S_NAMESPACE],

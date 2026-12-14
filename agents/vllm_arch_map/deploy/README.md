@@ -3,9 +3,13 @@
 This Kustomize bundle deploys the profiling REST API in `kernel-smith`.
 The API server is lightweight (no GPU, no root) and spawns K8s Jobs on demand
 for GPU profiling. Each Job pulls the container image, runs the profiler,
-writes results to a shared PVC, and exits — releasing the GPU when done.
+streams results back, and is deleted on completion — releasing the GPU.
 
-An administrator must install the cluster-scoped `arch-map-profiler` SCC.
+When NCU profiling is enabled, the API server automatically pauses DCGM
+before the Job starts and resumes it after completion.
+
+An administrator must install the cluster-scoped `arch-map-profiler` SCC
+and the `arch-map-dcgm-pause` ClusterRole.
 The SCC permits UID 0 and `SYS_ADMIN` only through a RoleBinding for the
 dedicated `arch-map-api` service account; it does not permit privileged
 containers, host namespaces, host ports, or host filesystem mounts. The
@@ -26,34 +30,18 @@ monitor Jobs.
 >   profiling. The dedicated SCC restricts this to the `arch-map-api` service
 >   account only. The API server itself runs without elevated privileges.
 
-Before deploying:
+## Prerequisites
 
-- Set `data.API_IMAGE` in `configmap.yaml` to a published image accessible to
-  the cluster. Kustomize copies this value into the Deployment.
-- Provide `secret.quay.yaml` in this directory as a Kubernetes
-  `kubernetes.io/dockerconfigjson` Secret named
-  `kernel-smith-vllm-arch-map-pull-secret`. Kustomize includes it and the
-  Deployment references it through `imagePullSecrets`. The credential file is
-  ignored by Git and must be supplied separately on each checkout. Do not
-  commit rendered manifests containing its data.
+- Set `data.API_IMAGE` in `configmap.yaml` to a published image accessible
+  to the cluster. Kustomize copies this value into the Deployment.
+- Create a `kubernetes.io/dockerconfigjson` Secret named
+  `kernel-smith-vllm-arch-map-pull-secret` in the `kernel-smith` namespace
+  with registry credentials. This secret is not committed to Git — create it
+  manually on each cluster.
 - Choose a model and backend pair in `ab-config.yaml` supported by the GPU
-  hardware. The supplied NVFP4 / `flashinfer_b12x` example requires compatible
-  Blackwell hardware (the b12x backend targets SM120+).
+  hardware.
 - Ensure a GPU node has capacity for one `nvidia.com/gpu`, 2 CPU cores, and
-  16 GiB requested system memory. Spawned Jobs tolerate the standard
-  `nvidia.com/gpu:NoSchedule` taint.
-- The PVC `arch-map-out` (40 GiB, `pvc.yaml`) stores job outputs. Both the
-  API server and spawned Jobs mount it at `/work/out`.
-
-From the repository root, the deployment command is:
-
-```bash
-oc apply -k agents/vllm_arch_map/deploy/
-```
-
-`AB_CONFIG` is mounted read-only from a ConfigMap. Change defaults through the
-ConfigMap; the API's `POST /v1/config` endpoint cannot write this mount. Job
-outputs persist on the PVC across pod restarts.
+  16 GiB memory. Spawned Jobs tolerate the `nvidia.com/gpu:NoSchedule` taint.
 
 ## API contract
 
@@ -67,29 +55,66 @@ outputs persist on the PVC across pod restarts.
 | `/v1/jobs/<job_id>/logs` | GET | Tail job logs |
 | `/v1/jobs/<job_id>/trace` | GET | Download trace archive (zip) |
 
+## Job lifecycle
+
+```
+POST /v1/execute
+  │
+  ├── Pause DCGM (if ncu: true)
+  ├── Create K8s Job manifest
+  ├── kubectl apply
+  ├── Wait for pod to start
+  ├── Stream pod logs → runner.log
+  ├── Delete Job (GPU released)
+  └── Resume DCGM
+```
+
 ## Operations playbook
 
-### Build & push image (only when Python code changes)
+### 1. Create the pull secret
+
+```bash
+oc -n kernel-smith create secret docker-registry kernel-smith-vllm-arch-map-pull-secret \
+  --docker-server=<registry> \
+  --docker-username=<username> \
+  --docker-password=<password>
+```
+
+### 2. Build and push image
 
 The Containerfile clones from GitHub at build time, so push code changes first.
 
 ```bash
-git add -A && git commit -m "your message" && git push
+# Commit and push code changes
+git add <changed files>
+git commit -m "your message"
+git push origin main
 
+# Build the container image (use --platform linux/amd64 on Mac)
 cd agents/vllm_arch_map
-podman build -f Containerfile.nvidia -t quay.io/kernel-smith/agent/vllm-arch-map/vllm-arch-map:latest .
-podman login quay.io
-podman push quay.io/kernel-smith/agent/vllm-arch-map/vllm-arch-map:latest
+podman build --platform linux/amd64 -f Containerfile.nvidia \
+  -t <registry>/<image>:latest .
+podman push <registry>/<image>:latest
 ```
 
-### Deploy
+### 3. Deploy (first time)
 
 ```bash
 oc apply -k agents/vllm_arch_map/deploy/
 oc rollout status deployment/arch-map-api -n kernel-smith --timeout=15m
 ```
 
-### Verify health
+### 4. Update (after image push)
+
+```bash
+# Restart the API pod to pull the new image
+oc -n kernel-smith delete pod -l app=arch-map-api
+
+# Wait for it to come back
+oc -n kernel-smith get pods -l app=arch-map-api -w
+```
+
+### 5. Verify health
 
 ```bash
 HOST=$(oc get route arch-map-api -n kernel-smith -o jsonpath='{.spec.host}')
@@ -98,40 +123,36 @@ curl -s http://$HOST/v1/healthz | python3 -m json.tool
 
 Confirm `"status": "ok"` and `"backend": "k8s"`.
 
-### Pause DCGM (required for NCU profiling)
-
-DCGM holds the GPU profiling hardware and blocks NCU. Pause it on the GPU node
-before submitting a job with `"ncu": true`.
+### 6. Submit a job
 
 ```bash
-# Find GPU nodes with DCGM pods
-oc get pods -n nvidia-gpu-operator -l app=nvidia-dcgm -o wide
-
-# Pause profiling on the target node's DCGM pod
-oc exec -n nvidia-gpu-operator <dcgm-pod-on-gpu-node> -- dcgmi profile --pause
-```
-
-### Submit a job
-
-```bash
-HOST=$(oc get route arch-map-api -n kernel-smith -o jsonpath='{.spec.host}')
-
 curl -s -X POST http://$HOST/v1/execute \
   -H 'Content-Type: application/json' \
   -d '{"job_type": "ab-regression"}' | python3 -m json.tool
 ```
 
-### Monitor
+### 7. Monitor
 
 ```bash
 # Check job status
 curl -s http://$HOST/v1/status/<job_id> | python3 -m json.tool
 
-# Tail logs via API (last 20 lines)
-curl -s "http://$HOST/v1/jobs/<job_id>/logs?tail=20"
+# Tail runner log (streams live profiler output)
+oc -n kernel-smith exec deploy/arch-map-api -- \
+  tail -f /work/out/<job_id>/runner.log
 
-# Or watch the K8s Job directly
+# Or watch the K8s Job pod directly
 oc -n kernel-smith logs job/<job_id> -f
+
+# Tail logs via API
+curl -s "http://$HOST/v1/jobs/<job_id>/logs?tail=20"
+```
+
+### 8. Download results
+
+```bash
+# Copy job output to local machine
+oc -n kernel-smith cp deploy/arch-map-api:/work/out/<job_id> ./<job_id>
 ```
 
 ### Update config (no rebuild needed)
@@ -148,20 +169,19 @@ oc rollout restart deployment/arch-map-api -n kernel-smith
 ### Tear down
 
 ```bash
-# Resume DCGM profiling first
-oc exec -n nvidia-gpu-operator <dcgm-pod> -- dcgmi profile --resume
-
-# Delete all resources
 oc delete -k agents/vllm_arch_map/deploy/
 ```
 
-### Notes
+## Notes
 
 - Use `http://` not `https://` — the route has no TLS configured.
-- Job outputs persist on the `arch-map-out` PVC across pod restarts.
 - The image uses `imagePullPolicy: Always`, so a rollout restart pulls the
   latest tag.
-- DCGM pause only lasts until the DCGM pod restarts — if the node reboots,
-  pause again.
+- Build with `--platform linux/amd64` on ARM machines (Mac) — the cluster
+  runs x86_64.
+- DCGM pause/resume is automatic when `ncu: true`. If DCGM is not running
+  on the cluster, it is skipped gracefully.
 - The API server does not need a GPU — it creates K8s Jobs that request GPUs
   and release them on completion.
+- Jobs are deleted after completion. Logs are captured in runner.log on the
+  API server's PVC.
