@@ -302,7 +302,7 @@ class JobManager:
                 if job_id in self.jobs:
                     return self.jobs[job_id]
         else:
-            job_id = f"ab_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+            job_id = f"ab-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
 
         params = load_default_config()
         params.update({k: v for k, v in overrides.items() if v is not None})
