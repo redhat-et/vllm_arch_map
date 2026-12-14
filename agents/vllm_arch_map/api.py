@@ -197,7 +197,7 @@ class K8sRunner:
                             ],
                         }],
                         "volumes": [
-                            {"name": "out", "persistentVolumeClaim": {"claimName": "arch-map-out"}},
+                            {"name": "out", "emptyDir": {"sizeLimit": "40Gi"}},
                             {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "8Gi"}},
                         ],
                     },
@@ -219,33 +219,36 @@ class K8sRunner:
                 self._return_code = proc.returncode
                 return
 
-            lf.write(f"\nWaiting for Job {job_id} to complete...\n")
+            lf.write(f"\nWaiting for pod to start...\n")
             lf.flush()
-            wait_proc = subprocess.run(
-                [K8S_CLI, "wait", f"job/{job_id}", "-n", K8S_NAMESPACE,
-                 "--for=condition=complete", "--timeout=3600s"],
-                stdout=lf, stderr=subprocess.STDOUT, check=False,
-            )
-
-            lf.write(f"\nFetching pod logs...\n")
-            lf.flush()
-            subprocess.run(
-                [K8S_CLI, "logs", f"job/{job_id}", "-n", K8S_NAMESPACE],
-                stdout=lf, stderr=subprocess.STDOUT, check=False,
-            )
-
-            if wait_proc.returncode != 0:
-                status = subprocess.run(
-                    [K8S_CLI, "get", f"job/{job_id}", "-n", K8S_NAMESPACE,
-                     "-o", "jsonpath={.status.conditions[*].type}"],
+            for _ in range(120):
+                check = subprocess.run(
+                    [K8S_CLI, "get", "pods", "-n", K8S_NAMESPACE,
+                     "-l", f"job-name={job_id}",
+                     "-o", "jsonpath={.items[0].status.phase}"],
                     capture_output=True, text=True, check=False,
                 )
-                if "Failed" in status.stdout:
-                    self._return_code = 1
-                else:
-                    self._return_code = wait_proc.returncode
-            else:
+                if check.stdout.strip() in ("Running", "Succeeded", "Failed"):
+                    break
+                time.sleep(5)
+
+            lf.write(f"Streaming logs from Job {job_id}...\n\n")
+            lf.flush()
+            log_proc = subprocess.Popen(
+                [K8S_CLI, "logs", f"job/{job_id}", "-n", K8S_NAMESPACE, "-f"],
+                stdout=lf, stderr=subprocess.STDOUT,
+            )
+            log_proc.wait()
+
+            status = subprocess.run(
+                [K8S_CLI, "get", f"job/{job_id}", "-n", K8S_NAMESPACE,
+                 "-o", "jsonpath={.status.conditions[*].type}"],
+                capture_output=True, text=True, check=False,
+            )
+            if "Complete" in status.stdout:
                 self._return_code = 0
+            else:
+                self._return_code = 1
 
     @property
     def return_code(self) -> int:
