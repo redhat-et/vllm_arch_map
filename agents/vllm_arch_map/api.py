@@ -153,8 +153,52 @@ class DockerRunner:
         return "\n".join(lines[-tail:])
 
 
+DCGM_NAMESPACE = os.getenv("DCGM_NAMESPACE", "nvidia-gpu-operator")
+DCGM_LABEL = os.getenv("DCGM_LABEL", "app=nvidia-dcgm")
+
+
 class K8sRunner:
     """Create a K8s/OpenShift Job per profiling run. GPU released on completion."""
+
+    def _dcgm_pause(self, lf) -> Optional[str]:
+        """Pause DCGM profiling. Returns the DCGM pod name for resume, or None."""
+        try:
+            result = subprocess.run(
+                [K8S_CLI, "get", "pods", "-n", DCGM_NAMESPACE,
+                 "-l", DCGM_LABEL, "-o", "jsonpath={.items[0].metadata.name}"],
+                capture_output=True, text=True, check=False, timeout=10,
+            )
+            dcgm_pod = result.stdout.strip()
+            if not dcgm_pod:
+                lf.write("No DCGM pod found — skipping pause\n")
+                lf.flush()
+                return None
+            lf.write(f"Pausing DCGM on {dcgm_pod}...\n")
+            lf.flush()
+            subprocess.run(
+                [K8S_CLI, "exec", dcgm_pod, "-n", DCGM_NAMESPACE,
+                 "--", "dcgmi", "profile", "--pause"],
+                stdout=lf, stderr=subprocess.STDOUT, check=False, timeout=30,
+            )
+            return dcgm_pod
+        except Exception as exc:
+            lf.write(f"DCGM pause failed: {exc}\n")
+            lf.flush()
+            return None
+
+    def _dcgm_resume(self, dcgm_pod: str, lf) -> None:
+        """Resume DCGM profiling."""
+        try:
+            lf.write(f"\nResuming DCGM on {dcgm_pod}...\n")
+            lf.flush()
+            subprocess.run(
+                [K8S_CLI, "exec", dcgm_pod, "-n", DCGM_NAMESPACE,
+                 "--", "dcgmi", "profile", "--resume"],
+                stdout=lf, stderr=subprocess.STDOUT, check=False, timeout=30,
+            )
+        except Exception as exc:
+            lf.write(f"DCGM resume failed: {exc}\n")
+            lf.flush()
 
     def start(self, job_id: str, params: Dict[str, Any], job_out_dir: Path, log_path: Path) -> None:
         runner_args = _build_runner_args(params, f"/work/out/{job_id}")
@@ -168,7 +212,6 @@ class K8sRunner:
             },
             "spec": {
                 "backoffLimit": 0,
-                "ttlSecondsAfterFinished": 3600,
                 "template": {
                     "metadata": {"labels": {"app": "arch-map-runner", "job-id": job_id}},
                     "spec": {
@@ -208,7 +251,11 @@ class K8sRunner:
         manifest_path = job_out_dir / "job.json"
         manifest_path.write_text(json.dumps(job_manifest, indent=2))
 
+        dcgm_pod = None
         with log_path.open("w", encoding="utf-8") as lf:
+            if params.get("ncu", False):
+                dcgm_pod = self._dcgm_pause(lf)
+
             lf.write(f"Creating K8s Job {job_id}\n")
             lf.flush()
             proc = subprocess.run(
@@ -216,6 +263,8 @@ class K8sRunner:
                 stdout=lf, stderr=subprocess.STDOUT, check=False,
             )
             if proc.returncode != 0:
+                if dcgm_pod:
+                    self._dcgm_resume(dcgm_pod, lf)
                 self._return_code = proc.returncode
                 return
 
@@ -249,6 +298,16 @@ class K8sRunner:
                 self._return_code = 0
             else:
                 self._return_code = 1
+
+            lf.write(f"\nDeleting Job {job_id}...\n")
+            lf.flush()
+            subprocess.run(
+                [K8S_CLI, "delete", f"job/{job_id}", "-n", K8S_NAMESPACE],
+                stdout=lf, stderr=subprocess.STDOUT, check=False,
+            )
+
+            if dcgm_pod:
+                self._dcgm_resume(dcgm_pod, lf)
 
     @property
     def return_code(self) -> int:

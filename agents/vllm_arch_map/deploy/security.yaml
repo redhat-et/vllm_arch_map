@@ -77,3 +77,28 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: arch-map-profiler
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: arch-map-dcgm-pause
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: arch-map-dcgm-pause
+subjects:
+  - kind: ServiceAccount
+    name: arch-map-api
+    namespace: kernel-smith
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: arch-map-dcgm-pause
