@@ -41,6 +41,68 @@ NCU_METRICS = {
     "l1tex__throughput.avg.pct_of_peak_sustained_active": "l1_throughput_pct",
 }
 
+def ncu_rep_to_json(ncu_rep_path, output_path, ncu_bin="ncu",
+                    device_name="NVIDIA L40", preset="full"):
+    """Convert .ncu-rep to optimizer-compatible normalized-profile.json.
+
+    Uses ``ncu --import --csv --page details`` which outputs friendly
+    metric names (Metric Name, Metric Unit, Metric Value) directly.
+    """
+    import io as _io
+
+    version_proc = subprocess.run(
+        [ncu_bin, "--version"], capture_output=True, text=True, check=False)
+    profiler_version = version_proc.stdout.strip() if version_proc.returncode == 0 else ""
+
+    csv_proc = subprocess.run(
+        [ncu_bin, "--import", ncu_rep_path, "--csv", "--page", "details"],
+        capture_output=True, text=True, check=False)
+    if csv_proc.returncode != 0:
+        print(f"  WARNING: ncu --csv --page details failed: {csv_proc.stderr}")
+        return 0
+
+    lines = csv_proc.stdout.splitlines()
+    header_idx = next(
+        (i for i, line in enumerate(lines)
+         if '"Kernel Name"' in line or "Kernel Name," in line), None)
+    if header_idx is None:
+        print("  WARNING: could not find CSV header in ncu details output")
+        return 0
+
+    reader = csv.DictReader(_io.StringIO("\n".join(lines[header_idx:])))
+    metrics = []
+    kernel_names = set()
+    for row in reader:
+        raw_val = row.get("Metric Value", "").replace(",", "").strip()
+        if not raw_val:
+            continue
+        try:
+            val = float(raw_val)
+        except ValueError:
+            val = raw_val
+        kname = row.get("Kernel Name", "")
+        kernel_names.add(kname)
+        metrics.append({
+            "name": row.get("Metric Name", ""),
+            "value": val,
+            "unit": row.get("Metric Unit", ""),
+            "source": "ncu",
+            "kernel": kname,
+        })
+
+    profile = {
+        "vendor": "nvidia",
+        "product": device_name,
+        "profiler": "ncu",
+        "profiler_version": profiler_version,
+        "preset": preset,
+        "metrics": metrics,
+        "warnings": [],
+    }
+    with open(output_path, "w") as f:
+        json.dump(profile, f, indent=2)
+    return len(kernel_names)
+
 VIEW_OPS = {"aten::transpose", "aten::t", "aten::permute", "aten::as_strided"}
 COPY_OPS = {"aten::contiguous", "aten::copy_", "aten::clone"}
 CAST_OPS = {"aten::to", "aten::_to_copy"}
@@ -834,6 +896,9 @@ def main():
                                     "--csv", "--page", "raw"],
                                    stdout=open(csv_path, "w"))
                     print(f"  NCU CSV → {csv_path}")
+                    json_path = output_dir / f"ncu_{label_b}_{wname}.json"
+                    n_kernels = ncu_rep_to_json(str(ncu_rep), str(json_path), ncu_bin=ncu_path)
+                    print(f"  NCU JSON → {json_path} ({n_kernels} kernels)")
                 else:
                     print(f"  WARNING: {ncu_rep} not found")
                 print(f"  NCU {wname} took {wl_elapsed/60:.1f} min")
