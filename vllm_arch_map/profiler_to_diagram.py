@@ -204,12 +204,18 @@ def raw_to_module_tree(raw_nodes, find_kernel, seq_start=0, find_all_kernels=Non
     for rn in raw_nodes:
         e = rn["_e"]
         is_mod = (e["cat"] == "python_function" and e["name"].startswith("nn.Module:")) or \
-                 (e["cat"] == "user_annotation" and e["name"].startswith("Module:"))
+                 (e["cat"] in ("user_annotation", "cuda_annotation") and e["name"].startswith("Module:"))
         if is_mod:
             if e["name"].startswith("nn.Module:"):
                 cls_inst = e["name"][11:].strip()
             else:
-                cls_inst = e["name"][7:].strip().rsplit(".", 1)[-1]
+                rest = e["name"][7:].strip()
+                # "ClassName:path" or legacy "path"
+                colon = rest.find(":")
+                if colon > 0 and "." not in rest[:colon]:
+                    cls_inst = rest[:colon]
+                else:
+                    cls_inst = rest.rsplit(".", 1)[-1]
             parts = cls_inst.rsplit("_", 1)
             cls = parts[0] if len(parts) == 2 and parts[1].isdigit() else cls_inst
             inst = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else 0
@@ -330,19 +336,21 @@ def _build_sub_ops(raw_children, find_kernel):
 
 def _guess_role(cpu_name, kernel_name):
     kl = kernel_name.lower()
-    if "gemm" in kl or "gemv" in kl or "cutlass" in kl:
-        return "gemm"
-    if "flash" in kl or "attention" in kl or "fmha" in kl:
+    if "reshape_and_cache" in kl:
+        return "kv_cache"
+    if "flash" in kl or "fmha" in kl or ("attention" in kl and "index" not in kl):
         return "flash_attention"
+    if "gemm" in kl or "gemv" in kl or "mma" in kl or "splitkreduce" in kl:
+        return "gemm"
     if "rms_norm" in kl or "layer_norm" in kl:
         return "rms_norm"
-    if "silu" in kl or "gelu" in kl:
+    if "silu" in kl or "gelu" in kl or "act_and_mul" in kl:
         return "silu_and_mul"
     if "rotary" in kl or "rope" in kl:
         return "rotary_embedding"
-    if "cache" in kl or "reshape_and_cache" in kl:
+    if "cache" in kl:
         return "kv_cache"
-    if "elementwise" in kl or "vectorized" in kl or "add" in kl:
+    if "elementwise" in kl or "vectorized" in kl:
         return "elementwise"
     if "embedding" in kl:
         return "embedding"
@@ -448,8 +456,634 @@ def build_kernel_summary(cats):
     return dict(sorted(summary.items(), key=lambda x: -x[1]["total_dur_us"])[:30])
 
 
-def process_trace(trace_path):
+def _cudagraph_kernel_role(name):
+    nl = name.lower()
+    if "embedding" in nl:
+        return "embedding"
+    if ("rotary" in nl or "rope" in nl) and "norm" in nl:
+        return "norm_rope"
+    if "rotary" in nl or "rope" in nl:
+        return "rope"
+    if "rms_norm" in nl or "layer_norm" in nl or "layernorm" in nl:
+        return "norm"
+    if "flash" in nl or "fmha" in nl:
+        return "attention"
+    if "reshape_and_cache" in nl:
+        return "kv_cache"
+    if "silu" in nl or "gelu" in nl:
+        return "activation"
+    if "splitk" in nl:
+        return "gemm_reduce"
+    if "gemm" in nl or "gemv" in nl or "mma" in nl or "cutlass" in nl:
+        return "gemm"
+    if "memcpy" in nl or "memset" in nl:
+        return "memcpy"
+    return "other"
+
+
+def _find_layer_period(kernels):
+    """Detect repeating kernel period in a CUDA graph trace.
+
+    Returns (offset, period, count) or None.
+    """
+    roles = [_cudagraph_kernel_role(k["name"]) for k in kernels]
+    n = len(roles)
+    best = None
+    for period in range(8, 30):
+        for offset in range(min(period + 25, n - period * 3)):
+            template = roles[offset:offset + period]
+            count = 0
+            pos = offset
+            while pos + period <= n:
+                if roles[pos:pos + period] == template:
+                    count += 1
+                    pos += period
+                else:
+                    break
+            if count >= 3 and (best is None or count > best[2] or
+                               (count == best[2] and period < best[1])):
+                best = (offset, period, count)
+    return best
+
+
+def _kernel_to_op(k):
+    kname = _demangle(k["name"])
+    short = kname[:80] + "..." if len(kname) > 80 else kname
+    return {
+        "op": short,
+        "dur_us": round(k.get("dur", 0), 1),
+        "gpu": short,
+        "gpu_full": kname,
+        "gpu_dur_us": round(k.get("dur", 0), 1),
+        "gpu_role": _guess_role("", kname),
+        "seq": 0,
+    }
+
+
+def _assign_layer_kernels(layer_kernels):
+    """Split a layer's kernels into attention-block, mlp-block, and norms.
+
+    Returns dict with keys: attn_children, mlp_children, pre_norm, mid_norm, post_norm.
+    """
+    result = {
+        "attn_ops": [], "mlp_ops": [],
+        "pre_norm": [], "mid_norm": [], "post_norm": [],
+    }
+    roles = [_cudagraph_kernel_role(k["name"]) for k in layer_kernels]
+
+    # Find the boundary between attention and MLP:
+    # After the attention block (kv_cache + attention + o_proj gemm),
+    # we hit a norm, then MLP starts.
+    saw_attention = False
+    phase = "attn"
+    for i, (k, role) in enumerate(zip(layer_kernels, roles)):
+        if role == "attention":
+            saw_attention = True
+        if phase == "attn":
+            if saw_attention and role == "norm" and i > 0:
+                # Check: is there a gemm before this norm (o_proj)?
+                # And is there more work after (MLP)?
+                remaining_gemms = sum(1 for r in roles[i + 1:] if r == "gemm")
+                if remaining_gemms > 0:
+                    result["mid_norm"].append(k)
+                    phase = "mlp"
+                    continue
+            result["attn_ops"].append(k)
+        elif phase == "mlp":
+            if role == "norm" and all(r in ("norm", "other", "memcpy")
+                                     for r in roles[i:]):
+                result["post_norm"].append(k)
+            else:
+                result["mlp_ops"].append(k)
+    return result
+
+
+def _ref_layer_children(ref_tree):
+    """Extract layer child class names from reference tree."""
+    if not ref_tree:
+        return {}
+    for ch in ref_tree.get("children", []):
+        if ch.get("repeat", 1) > 1 or "Layer" in ch.get("class", ""):
+            children = ch.get("children", [])
+            names = {}
+            for c in children:
+                cls = c.get("class", "")
+                cl = cls.lower()
+                if "attention" in cl or "attn" in cl:
+                    names["attn"] = cls
+                    names["attn_children"] = [
+                        gc.get("class", "") for gc in c.get("children", [])
+                    ]
+                elif "mlp" in cl or "feedforward" in cl or "gate" in cl:
+                    names["mlp"] = cls
+                    names["mlp_children"] = [
+                        gc.get("class", "") for gc in c.get("children", [])
+                    ]
+                elif "norm" in cl:
+                    names.setdefault("norm", cls)
+            names["layer"] = ch.get("class", "DecoderLayer")
+            return names
+    return {}
+
+
+def _build_submodule_ops(kernels, cls_name, instance=0):
+    """Build a module_tree node from a list of kernels."""
+    dur = sum(k.get("dur", 0) for k in kernels)
+    ops = [_kernel_to_op(k) for k in kernels]
+    for i, op in enumerate(ops):
+        op["seq"] = i
+    return {
+        "class": cls_name,
+        "instance": instance,
+        "dur_us": round(dur, 1),
+        "children": [],
+        "ops": ops,
+        "seq": 0,
+    }
+
+
+def _get_kernel_annotation(kernel_event):
+    """Extract Module: annotation from a kernel's args.name (CUDA graph annotations API).
+
+    Supports two formats:
+      "Module:ClassName:path"  → returns (path, ClassName)
+      "Module:path"            → returns (path, None)
+    Returns None if not annotated.
+    """
+    args = kernel_event.get("args") or {}
+    name = args.get("name", "")
+    if not isinstance(name, str) or not name.startswith("Module:"):
+        return None
+    rest = name[7:]
+    # New format: "ClassName:dotted.path"
+    # Class names never contain dots; paths always do (or are "__root__")
+    colon = rest.find(":")
+    if colon > 0 and "." not in rest[:colon] and rest[:colon] != "__root__":
+        return (rest[colon + 1:], rest[:colon])
+    return (rest, None)
+
+
+def _detect_replay_count(modules_seen):
+    """Detect number of CUDA graph replays from kernel repetition patterns."""
+    from collections import Counter
+    ratios = []
+    for path, kerns in modules_seen.items():
+        unique = len(set(k["name"] for k in kerns))
+        if unique > 0:
+            ratio = round(len(kerns) / unique)
+            if ratio < 50:
+                ratios.append(ratio)
+    if not ratios:
+        return 1
+    return Counter(ratios).most_common(1)[0][0]
+
+
+def _build_path_trie(modules_seen, path_to_class=None):
+    """Build a trie from dotted module paths → kernel lists + class names."""
+    root = {"_children": {}, "_kernels": [], "_cls": None}
+    for path, kerns in modules_seen.items():
+        parts = path.split(".")
+        node = root
+        for part in parts:
+            if part not in node["_children"]:
+                node["_children"][part] = {"_children": {}, "_kernels": [], "_cls": None}
+            node = node["_children"][part]
+        node["_kernels"].extend(kerns)
+        if path_to_class and path in path_to_class:
+            node["_cls"] = path_to_class[path]
+    return root
+
+
+def _dedup_kernel_ops(kernels):
+    """Deduplicate kernel ops: group by name, average durations."""
+    if not kernels:
+        return []
+    groups = {}
+    order = []
+    for k in kernels:
+        kn = k["name"]
+        if kn not in groups:
+            groups[kn] = []
+            order.append(kn)
+        groups[kn].append(k)
+    ops = []
+    for i, kn in enumerate(order):
+        kgroup = groups[kn]
+        avg_dur = sum(k.get("dur", 0) for k in kgroup) / len(kgroup)
+        display = _demangle(kn)
+        short = display[:80] + "..." if len(display) > 80 else display
+        op = {
+            "op": short,
+            "dur_us": round(avg_dur, 1),
+            "gpu": short,
+            "gpu_full": display,
+            "gpu_dur_us": round(avg_dur, 1),
+            "gpu_role": _guess_role("", display),
+            "seq": i,
+        }
+        if len(kgroup) > 1:
+            op["count"] = len(kgroup)
+        ops.append(op)
+    return ops
+
+
+def _trie_node_to_module(name, node_data, num_replays):
+    """Convert one trie node to a module_tree node."""
+    children_dict = node_data["_children"]
+    direct_kernels = node_data["_kernels"]
+    cls_from_ann = node_data.get("_cls")
+    child_names = list(children_dict.keys())
+    children = []
+
+    all_numeric = (len(child_names) > 1 and
+                   all(n.isdigit() for n in child_names))
+    if all_numeric:
+        # Layer instances: use first child's class name or derive from parent
+        first_cls = children_dict[child_names[0]].get("_cls")
+        common_cls = first_cls or (name.rstrip("s") if name.endswith("s") and len(name) > 1 else name)
+        for n in sorted(child_names, key=int):
+            child = _trie_node_to_module(common_cls, children_dict[n], num_replays)
+            child["instance"] = int(n)
+            children.append(child)
+    else:
+        for cname in child_names:
+            child_data = children_dict[cname]
+            child_child_names = list(child_data["_children"].keys())
+            # Flatten ModuleList-like containers: no own kernels, only numeric children
+            is_container = (not child_data["_kernels"] and
+                            len(child_child_names) > 1 and
+                            all(n.isdigit() for n in child_child_names))
+            if is_container:
+                first_cls = child_data["_children"][child_child_names[0]].get("_cls")
+                common_cls = first_cls or (cname.rstrip("s") if cname.endswith("s") and len(cname) > 1 else cname)
+                for n in sorted(child_child_names, key=int):
+                    grandchild = _trie_node_to_module(common_cls, child_data["_children"][n], num_replays)
+                    grandchild["instance"] = int(n)
+                    children.append(grandchild)
+            else:
+                children.append(_trie_node_to_module(cname, child_data, num_replays))
+
+    ops = _dedup_kernel_ops(direct_kernels)
+    own_dur = sum(k.get("dur", 0) for k in direct_kernels) / max(num_replays, 1)
+    children_dur = sum(c["dur_us"] for c in children)
+
+    display_name = cls_from_ann or name
+
+    return {
+        "class": display_name,
+        "instance": 0,
+        "dur_us": round(own_dur + children_dur, 1),
+        "children": children,
+        "ops": ops,
+        "seq": 0,
+    }
+
+
+def _align_collapsible_children(node):
+    """Ensure children that will be collapsed have matching internal structure."""
+    children = node.get("children", [])
+    for ch in children:
+        _align_collapsible_children(ch)
+
+    if len(children) < 3:
+        return
+    i = 0
+    while i < len(children):
+        cls = children[i]["class"]
+        run = [children[i]]
+        j = i + 1
+        while j < len(children) and children[j]["class"] == cls:
+            run.append(children[j])
+            j += 1
+        if len(run) >= 3:
+            _align_run_children(run)
+        i = j
+
+
+def _align_run_children(siblings):
+    """Align children across a run of same-class siblings, recursively."""
+    all_classes = []
+    seen = set()
+    for sib in siblings:
+        for ch in sib.get("children", []):
+            if ch["class"] not in seen:
+                all_classes.append(ch["class"])
+                seen.add(ch["class"])
+    if not all_classes:
+        return
+    for sib in siblings:
+        existing = {ch["class"]: ch for ch in sib.get("children", [])}
+        sib["children"] = [
+            existing[cls] if cls in existing else {
+                "class": cls, "instance": 0, "dur_us": 0,
+                "children": [], "ops": [], "seq": 0,
+            }
+            for cls in all_classes
+        ]
+    for ci in range(len(all_classes)):
+        sub = [sib["children"][ci] for sib in siblings]
+        if any(s.get("children") for s in sub):
+            _align_run_children(sub)
+
+
+def process_annotated_cudagraph_trace(trace_path):
+    """Process a CUDA graph trace that has kernel-level annotations.
+
+    When kernels carry args.name = "Module:..." from mark_kernels(),
+    builds the module tree directly from those annotations via a trie.
+    """
+    events = load_events(trace_path)
+    cats = categorize(events)
+    kernels = sorted(
+        [e for e in cats.get("kernel", []) if e.get("dur", 0) > 0],
+        key=lambda e: e["ts"],
+    )
+
+    modules_seen = {}
+    path_to_class = {}
+    for k in kernels:
+        ann = _get_kernel_annotation(k)
+        if ann is not None:
+            path, cls_name = ann
+            modules_seen.setdefault(path, []).append(k)
+            if cls_name:
+                path_to_class[path] = cls_name
+    if not modules_seen:
+        return None
+
+    num_replays = _detect_replay_count(modules_seen)
+    print(f"  {sum(len(v) for v in modules_seen.values())} annotated kernels, "
+          f"{len(modules_seen)} modules, {num_replays} replay(s)")
+
+    trie = _build_path_trie(modules_seen, path_to_class)
+
+    trie_children = trie["_children"]
+    if len(trie_children) == 1:
+        root_name = list(trie_children.keys())[0]
+        module_tree = _trie_node_to_module(root_name, trie_children[root_name], num_replays)
+    else:
+        child_nodes = [_trie_node_to_module(n, trie_children[n], num_replays)
+                       for n in trie_children]
+        module_tree = {
+            "class": "Model", "instance": 0,
+            "dur_us": round(sum(c["dur_us"] for c in child_nodes), 1),
+            "children": child_nodes, "ops": [], "seq": 0,
+        }
+
+    _align_collapsible_children(module_tree)
+    collapse_layers(module_tree)
+
+    kernel_summary = build_kernel_summary(cats)
+
+    num_layers = 0
+    def _find(node):
+        nonlocal num_layers
+        if node.get("repeat"):
+            num_layers = node["repeat"]
+            return
+        for ch in node.get("children", []):
+            _find(ch)
+    _find(module_tree)
+
+    ann_times = [k["ts"] for k in kernels if _get_kernel_annotation(k) is not None]
+    model_start = min(ann_times) if ann_times else 0
+    model_end = max(ann_times) if ann_times else 0
+
+    unannotated = [k for k in kernels if _get_kernel_annotation(k) is None]
+    pre_ops = [_kernel_to_op(k) for k in unannotated if k["ts"] < model_start]
+    post_ops = [_kernel_to_op(k) for k in unannotated if k["ts"] >= model_end]
+    infra = [_kernel_to_op(k) for k in unannotated
+             if model_start <= k["ts"] < model_end]
+    pre_ops.extend(infra)
+
+    stats = {
+        "total_cpu_ops": len(cats.get("cpu_op", [])),
+        "total_kernels": len(kernels),
+        "total_nn_module_events": 0,
+        "num_layers": num_layers,
+        "root_class": module_tree["class"],
+        "cuda_graph": True,
+        "annotated": True,
+        "num_replays": num_replays,
+    }
+
+    return module_tree, kernel_summary, pre_ops, post_ops, stats
+
+
+def process_cudagraph_trace(trace_path, reference_path=None):
+    """Process a CUDA graph Chrome trace → module_tree + kernel_summary + stats.
+
+    First tries annotated kernels (from mark_kernels API). Falls back to
+    detecting the repeating layer kernel pattern and mapping by role.
+
+    Returns same tuple as process_trace():
+        (module_tree, kernel_summary, pre_ops, post_ops, stats) or None.
+    """
+    # Try annotated path first
+    result = process_annotated_cudagraph_trace(trace_path)
+    if result is not None:
+        return result
+
+    events = load_events(trace_path)
+    cats = categorize(events)
+    kernels = sorted(
+        [e for e in cats.get("kernel", []) if e.get("dur", 0) > 0],
+        key=lambda e: e["ts"],
+    )
+    if not kernels:
+        print("  No GPU kernels in trace")
+        return None
+
+    ref_tree = None
+    ref_names = {}
+    if reference_path:
+        ref = json.loads(Path(reference_path).read_text())
+        ref_tree = ref.get("module_tree")
+        ref_names = _ref_layer_children(ref_tree)
+
+    layer_cls = ref_names.get("layer", "DecoderLayer")
+    attn_cls = ref_names.get("attn", "Attention")
+    mlp_cls = ref_names.get("mlp", "MLP")
+    norm_cls = ref_names.get("norm", "RMSNorm")
+    root_cls = ref_tree["class"] if ref_tree else "Model"
+
+    # Detect repeating layer pattern
+    result = _find_layer_period(kernels)
+    if not result:
+        print("  Could not detect repeating layer pattern in CUDA graph kernels")
+        return None
+
+    offset, period, num_layers = result
+
+    # Find ALL iterations: scan for every contiguous run of the same pattern
+    roles = [_cudagraph_kernel_role(k["name"]) for k in kernels]
+    layer_role_template = roles[offset:offset + period]
+    iterations = []
+    scan_pos = 0
+    while scan_pos < len(kernels) - period * 3:
+        # Look for start of layer pattern
+        for try_off in range(scan_pos, min(scan_pos + offset + period + 10, len(kernels) - period)):
+            if roles[try_off:try_off + period] == layer_role_template:
+                count = 0
+                p = try_off
+                while p + period <= len(kernels):
+                    if roles[p:p + period] == layer_role_template:
+                        count += 1
+                        p += period
+                    else:
+                        break
+                if count >= 3:
+                    iterations.append((try_off, count))
+                    scan_pos = p
+                    break
+        else:
+            break
+
+    if iterations:
+        # Use the LAST iteration (warmest GPU timing)
+        last_offset, last_count = iterations[-1]
+        # Find pre-kernels: look backwards from last_offset for pre-layer ops
+        pre_start = last_offset
+        # Walk back to find the start of this iteration's pre-layer kernels
+        # (look for the gap or beginning of non-layer kernels)
+        if len(iterations) > 1:
+            prev_end = iterations[-2][0] + iterations[-2][1] * period
+            pre_start = prev_end
+            # Skip post-model ops from previous iteration
+            for i in range(prev_end, last_offset):
+                if roles[i] == "embedding" or i >= last_offset - offset:
+                    pre_start = i
+                    break
+        else:
+            pre_start = 0
+
+        offset = last_offset
+        num_layers = last_count
+        pre_kernels = kernels[pre_start:offset]
+        n_iter = len(iterations)
+    else:
+        pre_kernels = kernels[:offset]
+        n_iter = 1
+
+    print(f"  CUDA graph: {num_layers} layers x {period} kernels/layer, "
+          f"{n_iter} iteration(s), using last iteration")
+
+    layer_groups = [
+        kernels[offset + i * period: offset + (i + 1) * period]
+        for i in range(num_layers)
+    ]
+    post_start = offset + num_layers * period
+    all_post = kernels[post_start:]
+    # Trim post-model ops: only keep kernels up to the next iteration boundary.
+    # Next iteration starts with an embedding kernel preceded by pre-layer setup.
+    post_kernels = all_post
+    for i, k in enumerate(all_post):
+        if _cudagraph_kernel_role(k["name"]) == "embedding" and i > 0:
+            # Walk back past pre-layer setup kernels (prepare, gather, etc.)
+            trim_at = i
+            for j in range(i - 1, 0, -1):
+                name = all_post[j]["name"].lower()
+                if any(m in name for m in ("prepare", "gather", "compute_slot",
+                                           "combine_sampled", "arange", "fill")):
+                    trim_at = j
+                else:
+                    break
+            post_kernels = all_post[:trim_at]
+            break
+
+    # Build per-layer module trees
+    layer_children = []
+    for i, lk in enumerate(layer_groups):
+        assigned = _assign_layer_kernels(lk)
+        layer_dur = sum(k.get("dur", 0) for k in lk)
+
+        attn_node = _build_submodule_ops(assigned["attn_ops"], attn_cls, 0)
+        mlp_node = _build_submodule_ops(assigned["mlp_ops"], mlp_cls, 0)
+
+        children = [attn_node, mlp_node]
+        ops = []
+        for nk in assigned["mid_norm"]:
+            ops.append(_kernel_to_op(nk))
+        for nk in assigned["post_norm"]:
+            ops.append(_kernel_to_op(nk))
+
+        layer_children.append({
+            "class": layer_cls,
+            "instance": i,
+            "dur_us": round(layer_dur, 1),
+            "children": children,
+            "ops": ops,
+            "seq": i,
+        })
+
+    # Pre/post model ops
+    pre_ops = [_kernel_to_op(k) for k in pre_kernels]
+    post_ops = [_kernel_to_op(k) for k in post_kernels]
+
+    # Embedding (first pre-kernel with embedding role, or first layer kernel)
+    emb_children = []
+    if pre_kernels:
+        emb_kernels = [k for k in pre_kernels
+                       if _cudagraph_kernel_role(k["name"]) == "embedding"]
+        if emb_kernels:
+            emb_dur = sum(k.get("dur", 0) for k in emb_kernels)
+            emb_children.append({
+                "class": "VocabParallelEmbedding",
+                "instance": 0,
+                "dur_us": round(emb_dur, 1),
+                "children": [],
+                "ops": [_kernel_to_op(k) for k in emb_kernels],
+                "seq": 0,
+            })
+
+    # Final norm from post-layer kernels
+    final_norm_children = []
+    if post_kernels:
+        norm_kernels = [k for k in post_kernels
+                        if _cudagraph_kernel_role(k["name"]) == "norm"]
+        if norm_kernels:
+            norm_dur = sum(k.get("dur", 0) for k in norm_kernels)
+            final_norm_children.append({
+                "class": norm_cls,
+                "instance": num_layers,
+                "dur_us": round(norm_dur, 1),
+                "children": [],
+                "ops": [_kernel_to_op(k) for k in norm_kernels],
+                "seq": 0,
+            })
+
+    iter_kernels = pre_kernels + [k for lg in layer_groups for k in lg] + post_kernels
+    total_dur = sum(k.get("dur", 0) for k in iter_kernels)
+    module_tree = {
+        "class": root_cls,
+        "instance": 0,
+        "dur_us": round(total_dur, 1),
+        "children": emb_children + layer_children + final_norm_children,
+        "ops": [],
+    }
+
+    collapse_layers(module_tree)
+
+    kernel_summary = build_kernel_summary(cats)
+    stats = {
+        "total_cpu_ops": len(cats.get("cpu_op", [])),
+        "total_kernels": len(kernels),
+        "total_nn_module_events": 0,
+        "num_layers": num_layers,
+        "root_class": root_cls,
+        "cuda_graph": True,
+        "kernels_per_layer": period,
+    }
+
+    return module_tree, kernel_summary, pre_ops, post_ops, stats
+
+
+def process_trace(trace_path, reference_path=None):
     """Process a single Chrome trace → module_tree + kernel_summary + stats.
+
+    For CUDA graph traces (cudaGraphLaunch present, no module markers), falls
+    back to process_cudagraph_trace() which builds the module tree from the
+    repeating kernel pattern.
 
     Returns (module_tree, kernel_summary, pre_ops, post_ops, stats) or None on error.
     """
@@ -472,12 +1106,25 @@ def process_trace(trace_path):
         modules = [e for e in cats.get("user_annotation", [])
                    if (e.get("name") or "").startswith("Module:")
                    and e["pid"] == main_pid and e["tid"] == main_tid]
+    if not modules:
+        modules = [e for e in cats.get("cuda_annotation", [])
+                   if (e.get("name") or "").startswith("Module:")
+                   and e["pid"] == main_pid and e["tid"] == main_tid]
     cpu_ops = [e for e in cpu_op_events
                if e["pid"] == main_pid and e["tid"] == main_tid]
 
     n_rt = len(cats.get("cuda_runtime", []))
     n_kern = len(cats.get("kernel", []))
     print(f"  {len(events)} events | {len(modules)} modules | {len(cpu_ops)} cpu_ops | {n_kern} kernels | {n_rt} cuda_runtime")
+
+    # CUDA graph fallback: no module markers but has cudaGraphLaunch
+    if not modules:
+        graph_launches = [e for e in cats.get("cuda_runtime", [])
+                          if e.get("name") == "cudaGraphLaunch"]
+        if graph_launches:
+            print(f"  CUDA graph trace detected ({len(graph_launches)} launches, 0 module markers)")
+            print(f"  Falling back to kernel-pattern-based module tree")
+            return process_cudagraph_trace(trace_path, reference_path=reference_path)
 
     raw_roots = build_dfs_tree(modules, cpu_ops, find_kernel, main_pid, main_tid)
 
@@ -763,7 +1410,8 @@ def process_per_request_traces(per_request_dir, out_dir):
     print(f"  {len(trees)} requests merged into one tree")
 
 
-def main(out_dir="samples", traces_dir="samples/traces", per_request_dir=None, trace_file=None):
+def main(out_dir="samples", traces_dir="samples/traces", per_request_dir=None,
+         trace_file=None, reference=None):
     if per_request_dir:
         process_per_request_traces(per_request_dir, out_dir)
         return
@@ -790,20 +1438,21 @@ def main(out_dir="samples", traces_dir="samples/traces", per_request_dir=None, t
         print("Warning: model_tree.json not found, using defaults")
 
     print(f"Processing {trace_path.name}...")
-    result = process_trace(trace_path)
+    result = process_trace(trace_path, reference_path=reference)
     if result is None:
         print("Error: could not process trace")
         raise SystemExit(1)
 
     module_tree, kernel_summary, pre_ops, post_ops, stats = result
 
+    mode = "cuda_graph" if stats.get("cuda_graph") else "prefill"
     output = {
         "model": model_name,
         "device": device,
         "dtype": dtype,
         "engine": engine,
         "config": config,
-        "mode": "prefill",
+        "mode": mode,
         "iterations": 1,
         "layers": stats["num_layers"],
         "ops_per_layer": 0,
@@ -831,7 +1480,11 @@ if __name__ == "__main__":
                         help="Directory of per-request Chrome traces from profile_serve.py")
     parser.add_argument("--trace-file", default=None,
                         help="Direct path to a Chrome trace JSON file")
+    parser.add_argument("--reference", default=None,
+                        help="Reference model_execution.json from eager profiling "
+                             "(provides module class names for CUDA graph traces)")
     args = parser.parse_args()
 
     main(out_dir=args.out_dir, traces_dir=args.traces_dir,
-         per_request_dir=args.per_request_dir, trace_file=args.trace_file)
+         per_request_dir=args.per_request_dir, trace_file=args.trace_file,
+         reference=args.reference)
